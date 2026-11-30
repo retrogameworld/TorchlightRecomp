@@ -4,6 +4,18 @@ Native PC port of the Xbox 360 (XBLA) version of Torchlight. **No game files are
 
 **Download:** see [Releases](../../releases).
 
+## WHAT'S NEW IN v1.2
+
+  - No more antivirus false alarms. TorchlightRecomp.exe is a plain, unpacked
+    program: no UPX or any other packer.
+  - The AI upscaler used on the first start (Real-ESRGAN) is no longer carried
+    inside TorchlightRecomp.exe. It now sits in its own tools\upscaler folder,
+    so you can see exactly what runs.
+  - VirusTotal scan of TorchlightRecomp.exe v1.2:
+    https://www.virustotal.com/gui/file/0261c6c7fd7b6c014e6f4d44e2dd226fe0a4f641c722ba95c20214d12e1b4a9c
+  - Nothing else changed in the game or its settings. To keep your saves, copy
+    the UserData folder from your old folder into the new one.
+
 ## WHY I MADE THIS
 
 The original PC Torchlight (2009) has no real controller support. It is built
@@ -84,6 +96,8 @@ Under the hood
   - Xenos GPU shaders converted to SPIR-V and rendered with Vulkan; window,
     sound and controllers through SDL2
   - Much lower CPU and GPU use than running the game in an emulator
+  - Plain, unpacked exe (no UPX or other packer); the AI upscaler is a separate
+    program in tools\upscaler
 
 ## FIRST START: ADD YOUR OWN GAME
 
@@ -110,6 +124,7 @@ To give the folder to someone else later, open Settings.exe and press
   TorchlightRecomp.exe   The game. Double-click to play.
   Settings.exe           Settings window (graphics, save location, Play).
   dxcompiler.dll         Shader compiler used by the game.
+  tools\upscaler\        The AI upscaler (Real-ESRGAN), used once on the first start.
   game\                  Put your own copy of the game here (first start only).
   Torchlight.pak         Made on the first start from your copy: the game data,
                          packed and encrypted.
@@ -179,6 +194,6 @@ legally obtained copy of the Xbox 360 version of Torchlight.
 
 The AI upscaling uses Real-ESRGAN (realesrgan-ncnn-vulkan and the
 realesrgan-x4plus-anime model, BSD 3-Clause licence, by Xintao Wang et al.),
-carried inside TorchlightRecomp.exe and run once on the first start.
+in the tools\upscaler folder and run once on the first start.
 
 XBOX 360 Recomp by r/evillurkz

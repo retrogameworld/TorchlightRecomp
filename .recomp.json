@@ -1,0 +1,15 @@
+{
+  "$schema": "https://recomp.fyi/schema/v1.json",
+  "game": "Torchlight",
+  "wikidata": "Q201792",
+  "system": "Xbox 360",
+  "type": "recomp",
+  "project": "Torchlight Recompiled",
+  "status": "released",
+  "targets": ["Windows"],
+  "toolchain": "XenonRecomp",
+  "approach": "Static recompilation of the Xbox Live Arcade release with XenonRecomp, with a native Vulkan and SDL2 runtime.",
+  "original": {"serial": "58410A7E"},
+  "maintainers": [{"name": "retrogameworld", "link": "https://github.com/retrogameworld"}],
+  "notes": "Closed source; release builds only. You need your own Xbox 360 copy of Torchlight (Xbox Live Arcade). Controller only."
+}

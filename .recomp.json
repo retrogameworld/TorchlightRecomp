@@ -11,5 +11,5 @@
   "approach": "Static recompilation of the Xbox Live Arcade release with XenonRecomp, with a native Vulkan and SDL2 runtime.",
   "original": {"serial": "58410A7E"},
   "maintainers": [{"name": "retrogameworld", "link": "https://github.com/retrogameworld"}],
-  "notes": "Closed source; release builds only. You need your own Xbox 360 copy of Torchlight (Xbox Live Arcade). Controller only."
+  "notes": "Source code (GPL-3.0) and release builds. You need your own Xbox 360 copy of Torchlight (Xbox Live Arcade). Controller only."
 }

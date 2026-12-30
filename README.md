@@ -2,7 +2,7 @@
 
 Native PC port of the Xbox 360 (XBLA) version of Torchlight. **No game files are included**: you need your own copy.
 
-**Download:** see [Releases](../../releases).
+**Download:** see [Releases](../../releases). **Source code:** this repository, see [BUILDING.md](BUILDING.md).
 
 ## WHAT'S NEW IN v1.2
 
@@ -184,12 +184,24 @@ Files), the game uses AppData automatically.
 
   - A native Android (ARM64) version.
 
+## SOURCE CODE AND LICENCE
+
+The source code is in this repository, under the GNU General Public License v3.0
+(see [LICENSE](LICENSE)). The runtime is based on
+[UnleashedRecomp](https://github.com/hedge-dev/UnleashedRecomp) (GPL-3.0), and the
+port is built with [XenonRecomp](https://github.com/hedge-dev/XenonRecomp) and
+[XenosRecomp](https://github.com/hedge-dev/XenosRecomp). Our changes to XenonRecomp
+and plume are in the patches folder.
+
+The game's files and the code translated from the game are not included. You make
+those on your own PC from your own copy: [BUILDING.md](BUILDING.md) has the steps.
+
 ## LEGAL
 
 This is a fan project, not affiliated with or endorsed by Runic Games, Perfect
 World or Microsoft. Torchlight and its content belong to their owners.
 
-This folder contains no game files, art, music or sound. You need your own
+This project contains no game files, art, music or sound. You need your own
 legally obtained copy of the Xbox 360 version of Torchlight.
 
 The AI upscaling uses Real-ESRGAN (realesrgan-ncnn-vulkan and the

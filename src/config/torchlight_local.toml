@@ -1,0 +1,74 @@
+# Step 11 experiment: like torchlight.toml, registers as C++ locals where safe -> builds\ppc_local
+# XenonRecomp config for Torchlight (XBLA, title 58410A7E, version 3 / v1.15)
+[main]
+file_path = "../../work/default.xex"
+out_directory_path = "../../builds/ppc_local"
+switch_table_file_path = "jump_tables.toml"
+
+skip_lr = true
+skip_msr = true
+ctr_as_local = true
+xer_as_local = true
+reserved_as_local = true
+cr_as_local = true
+non_argument_as_local = true
+non_volatile_as_local = true # Step 11: only in functions found safe (safe_locals)
+safe_locals = true
+local_unwind_address = 0x8286F530
+seh_handler_thunk_address = 0x830268EC
+
+restgprlr_14_address = 0x82860950
+savegprlr_14_address = 0x82860900
+restfpr_14_address = 0x828609FC
+savefpr_14_address = 0x828609B0
+restvmx_14_address = 0x82862928
+savevmx_14_address = 0x82862690
+restvmx_64_address = 0x828629BC
+savevmx_64_address = 0x82862724
+# CRT setjmp/longjmp (FreeType/libpng error paths). Emitted as host setjmp/longjmp.
+setjmp_address = 0x82864230
+longjmp_address = 0x828636E0
+functions = [
+    { address = 0x82201750, size = 0x98 },
+    { address = 0x822DF308, size = 0x1BC },
+    { address = 0x822E0190, size = 0xF4 },
+    { address = 0x8232EFE0, size = 0x640 },
+    { address = 0x82348D30, size = 0xC0 },
+    { address = 0x82348DF0, size = 0xA0 },
+    { address = 0x82371D28, size = 0xA0 },
+    { address = 0x8237FC90, size = 0x90 },
+    { address = 0x82466880, size = 0x150 },
+    { address = 0x82467E38, size = 0x240 },
+    { address = 0x82473E9C, size = 0xC4 },
+    { address = 0x82476D80, size = 0x80 },
+    { address = 0x8248EE10, size = 0x100 },
+    { address = 0x82584588, size = 0x1DC },
+    { address = 0x825C5850, size = 0x78 },
+    { address = 0x826134A8, size = 0x160 },
+    { address = 0x82616598, size = 0x150 },
+    { address = 0x82616AA0, size = 0x100 },
+    { address = 0x826170B8, size = 0x148 },
+    { address = 0x826172A0, size = 0xD4 },
+    { address = 0x8261B7E8, size = 0x190 },
+    { address = 0x8261C280, size = 0x120 },
+    { address = 0x82620118, size = 0x190 },
+    { address = 0x82620BA0, size = 0x120 },
+    { address = 0x82624208, size = 0x11C },
+    { address = 0x82624338, size = 0x184 },
+    { address = 0x82667118, size = 0xDC },
+    { address = 0x8267DA78, size = 0x384 },
+    { address = 0x826B8EA8, size = 0x1D4 },
+    { address = 0x826D6010, size = 0x154 },
+    { address = 0x826F6C80, size = 0x174 },
+    { address = 0x8278A188, size = 0x224 },
+    { address = 0x82814758, size = 0x110 },
+    { address = 0x8289F1C0, size = 0x54C },
+    { address = 0x8289F41C, size = 0x2F0 },
+    { address = 0x8289F5D0, size = 0x130 },
+    { address = 0x828C88D8, size = 0x80 },
+    { address = 0x829B7078, size = 0x68 },
+    { address = 0x829B70E0, size = 0x64 },
+    { address = 0x829B7148, size = 0x5C },
+    { address = 0x829B71A8, size = 0x198 },
+    { address = 0x829B7340, size = 0x16C },
+]

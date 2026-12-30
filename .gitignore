@@ -1,0 +1,12 @@
+# Nothing made from the game belongs in this repository.
+/builds/
+/work/
+/extracted/
+/game/
+/tools/XenonRecomp/
+/tools/XenosRecomp/
+/tools/UnleashedRecomp/
+/tools/realesrgan/
+*.xex
+*.pak
+__pycache__/

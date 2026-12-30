@@ -1,0 +1,864 @@
+diff --git a/XenonRecomp/recompiler.cpp b/XenonRecomp/recompiler.cpp
+index fa91527..e265f1f 100644
+--- a/XenonRecomp/recompiler.cpp
++++ b/XenonRecomp/recompiler.cpp
+@@ -1,5 +1,6 @@
+ #include "pch.h"
+ #include "recompiler.h"
++#include <bitset>
+ #include <xex_patcher.h>
+ 
+ static uint64_t ComputeMask(uint32_t mstart, uint32_t mstop)
+@@ -214,6 +215,18 @@ void Recompiler::Analyse()
+                 {
+                     auto data = section.data + address - section.base;
+                     auto& fn = functions.emplace_back(Function::Analyze(data, section.base + section.size - address, address));
++
++                    // Torchlight: same overlap guard as in the linear sweep below.
++                    for (size_t a = address + 4; a < address + fn.size; a += 4)
++                    {
++                        auto known = image.symbols.find(a);
++                        if (known != image.symbols.end() && known->address == a && known->type == Symbol_Function)
++                        {
++                            fn.size = a - address;
++                            break;
++                        }
++                    }
++
+                     image.symbols.emplace(fmt::format("sub_{:X}", fn.base), fn.base, fn.size, Symbol_Function);
+                 }
+             }
+@@ -243,6 +256,19 @@ void Recompiler::Analyse()
+             else
+             {
+                 auto& fn = functions.emplace_back(Function::Analyze(data, dataEnd - data, base));
++
++                // Torchlight: don't run over the start of a known function
++                // (e.g. one listed in the config), or it gets skipped.
++                for (size_t a = base + 4; a < base + fn.size; a += 4)
++                {
++                    auto known = image.symbols.find(a);
++                    if (known != image.symbols.end() && known->address == a && known->type == Symbol_Function)
++                    {
++                        fn.size = a - base;
++                        break;
++                    }
++                }
++
+                 image.symbols.emplace(fmt::format("sub_{:X}", fn.base), fn.base, fn.size, Symbol_Function);
+ 
+                 base += fn.size;
+@@ -268,8 +294,8 @@ bool Recompiler::Recompile(
+     // TODO: we could cache these formats in an array
+     auto r = [&](size_t index)
+         {
+-            if ((config.nonArgumentRegistersAsLocalVariables && (index == 0 || index == 2 || index == 11 || index == 12)) || 
+-                (config.nonVolatileRegistersAsLocalVariables && index >= 14))
++            if ((fnNonArgLocals && (index == 0 || index == 2 || index == 11 || index == 12)) || 
++                (fnNonVolatileLocals && index >= 14))
+             {
+                 localVariables.r[index] = true;
+                 return fmt::format("r{}", index);
+@@ -279,8 +305,8 @@ bool Recompiler::Recompile(
+ 
+     auto f = [&](size_t index)
+         {
+-            if ((config.nonArgumentRegistersAsLocalVariables && index == 0) ||
+-                (config.nonVolatileRegistersAsLocalVariables && index >= 14))
++            if ((fnNonArgLocals && index == 0) ||
++                (fnNonVolatileLocals && index >= 14))
+             {
+                 localVariables.f[index] = true;
+                 return fmt::format("f{}", index);
+@@ -290,8 +316,8 @@ bool Recompiler::Recompile(
+ 
+     auto v = [&](size_t index)
+         {
+-            if ((config.nonArgumentRegistersAsLocalVariables && (index >= 32 && index <= 63)) ||
+-                (config.nonVolatileRegistersAsLocalVariables && ((index >= 14 && index <= 31) || (index >= 64 && index <= 127))))
++            if ((fnNonArgLocals && (index >= 32 && index <= 63)) ||
++                (fnNonVolatileLocals && ((index >= 14 && index <= 31) || (index >= 64 && index <= 127))))
+             {
+                 localVariables.v[index] = true;
+                 return fmt::format("v{}", index);
+@@ -373,12 +399,14 @@ bool Recompiler::Recompile(
+         {
+             if (address == config.longJmpAddress)
+             {
+-                println("\tlongjmp(*reinterpret_cast<jmp_buf*>(base + {}.u32), {}.s32);", r(3), r(4));
++                // Torchlight: PPC_LONGJMP/PPC_SETJMP (ppc_context.h) instead of the CRT ones; the
++                // Windows CRT longjmp unwinds host frames and crashed in the recompiled code.
++                println("\tPPC_LONGJMP(base + {}.u32, {}.s32);", r(3), r(4));
+             }
+             else if (address == config.setJmpAddress)
+             {
+                 println("\t{} = ctx;", env());
+-                println("\t{}.s64 = setjmp(*reinterpret_cast<jmp_buf*>(base + {}.u32));", temp(), r(3));
++                println("\t{}.s64 = PPC_SETJMP(base + {}.u32);", temp(), r(3));
+                 println("\tif ({}.s64 != 0) ctx = {};", temp(), env());
+                 println("\t{} = {};", r(3), temp());
+             }
+@@ -388,7 +416,7 @@ bool Recompiler::Recompile(
+ 
+                 if (targetSymbol != image.symbols.end() && targetSymbol->address == address && targetSymbol->type == Symbol_Function)
+                 {
+-                    if (config.nonVolatileRegistersAsLocalVariables && (targetSymbol->name.find("__rest") == 0 || targetSymbol->name.find("__save") == 0))
++                    if (fnNonVolatileLocals && (targetSymbol->name.find("__rest") == 0 || targetSymbol->name.find("__save") == 0))
+                     {
+                         // print nothing
+                     }
+@@ -420,6 +448,30 @@ bool Recompiler::Recompile(
+             }
+         };
+ 
++    // Torchlight: ctr branches (bdz, bdnz, ...) can leave the function too;
++    // treat those like printConditionalBranch does, as a tail call.
++    auto printCtrBranch = [&](const std::string& cond, size_t target)
++        {
++            if (target < fn.base || target >= fn.base + fn.size)
++            {
++                println("\tif ({}) {{", cond);
++                print("\t");
++                printFunctionCall(target);
++                println("\t\treturn;");
++                println("\t}}");
++            }
++            else
++            {
++                println("\tif ({}) goto loc_{:X};", cond, target);
++            }
++        };
++
++    auto crBitName = [](size_t bi)
++        {
++            static const char* names[] = { "lt", "gt", "eq", "so" };
++            return names[bi % 4];
++        };
++
+     auto printSetFlushMode = [&](bool enable)
+         {
+             auto newState = enable ? CSRState::VMX : CSRState::FPU;
+@@ -649,7 +701,7 @@ bool Recompiler::Recompile(
+ 
+     case PPC_INST_BDZ:
+         println("\t--{}.u64;", ctr());
+-        println("\tif ({}.u32 == 0) goto loc_{:X};", ctr(), insn.operands[0]);
++        printCtrBranch(fmt::format("{}.u32 == 0", ctr()), insn.operands[0]);
+         break;
+ 
+     case PPC_INST_BDZLR:
+@@ -659,13 +711,13 @@ bool Recompiler::Recompile(
+ 
+     case PPC_INST_BDNZ:
+         println("\t--{}.u64;", ctr());
+-        println("\tif ({}.u32 != 0) goto loc_{:X};", ctr(), insn.operands[0]);
++        printCtrBranch(fmt::format("{}.u32 != 0", ctr()), insn.operands[0]);
+         break;
+ 
+     case PPC_INST_BDNZF:
+-        // NOTE: assuming eq here as a shortcut because all the instructions in the game do that
++        // Torchlight: use the real CR bit instead of assuming eq.
+         println("\t--{}.u64;", ctr());
+-        println("\tif ({}.u32 != 0 && !{}.eq) goto loc_{:X};", ctr(), cr(insn.operands[0] / 4), insn.operands[1]);
++        printCtrBranch(fmt::format("{}.u32 != 0 && !{}.{}", ctr(), cr(insn.operands[0] / 4), crBitName(insn.operands[0])), insn.operands[1]);
+         break;
+ 
+     case PPC_INST_BEQ:
+@@ -827,23 +879,28 @@ bool Recompiler::Recompile(
+         break;
+ 
+     case PPC_INST_DIVD:
+-        println("\t{}.s64 = {}.s64 / {}.s64;", r(insn.operands[0]), r(insn.operands[1]), r(insn.operands[2]));
++        // Torchlight patch: x86 traps on /0 and INT_MIN/-1, PowerPC does not.
++        // (An earlier version of this patch lost the println and emitted nothing: FreeType's
++        // FT_DivFix/FT_MulDiv returned garbage and all text was 1 pixel tall.)
++        println("\t{}.s64 = ({}.s64 == 0 || ({}.s64 == INT64_MIN && {}.s64 == -1)) ? 0 : {}.s64 / {}.s64;", r(insn.operands[0]), r(insn.operands[2]), r(insn.operands[1]), r(insn.operands[2]), r(insn.operands[1]), r(insn.operands[2]));
++        if (strchr(insn.opcode->name, '.'))
++            println("\t{}.compare<int32_t>({}.s32, 0, {});", cr(0), r(insn.operands[0]), xer());
+         break;
+ 
+     case PPC_INST_DIVDU:
+-        println("\t{}.u64 = {}.u64 / {}.u64;", r(insn.operands[0]), r(insn.operands[1]), r(insn.operands[2]));
++        println("\t{}.u64 = {}.u64 == 0 ? 0 : {}.u64 / {}.u64;", r(insn.operands[0]), r(insn.operands[2]), r(insn.operands[1]), r(insn.operands[2]));
+         if (strchr(insn.opcode->name, '.'))
+             println("\t{}.compare<int32_t>({}.s32, 0, {});", cr(0), r(insn.operands[0]), xer());
+         break;
+ 
+     case PPC_INST_DIVW:
+-        println("\t{}.s32 = {}.s32 / {}.s32;", r(insn.operands[0]), r(insn.operands[1]), r(insn.operands[2]));
++        println("\t{}.s32 = ({}.s32 == 0 || ({}.s32 == INT32_MIN && {}.s32 == -1)) ? 0 : {}.s32 / {}.s32;", r(insn.operands[0]), r(insn.operands[2]), r(insn.operands[1]), r(insn.operands[2]), r(insn.operands[1]), r(insn.operands[2]));
+         if (strchr(insn.opcode->name, '.'))
+             println("\t{}.compare<int32_t>({}.s32, 0, {});", cr(0), r(insn.operands[0]), xer());
+         break;
+ 
+     case PPC_INST_DIVWU:
+-        println("\t{}.u32 = {}.u32 / {}.u32;", r(insn.operands[0]), r(insn.operands[1]), r(insn.operands[2]));
++        println("\t{}.u32 = {}.u32 == 0 ? 0 : {}.u32 / {}.u32;", r(insn.operands[0]), r(insn.operands[2]), r(insn.operands[1]), r(insn.operands[2]));
+         if (strchr(insn.opcode->name, '.'))
+             println("\t{}.compare<int32_t>({}.s32, 0, {});", cr(0), r(insn.operands[0]), xer());
+         break;
+@@ -1260,7 +1317,7 @@ bool Recompiler::Recompile(
+         break;
+ 
+     case PPC_INST_MFTB:
+-        println("\t{}.u64 = __rdtsc();", r(insn.operands[0]));
++        println("\t{{ extern uint64_t PPCQueryTimeBase(); {}.u64 = PPCQueryTimeBase(); }}", r(insn.operands[0])); // Torchlight: 49.875 MHz guest timebase scaled from a host clock (runtime)
+         break;
+ 
+     case PPC_INST_MR:
+@@ -2212,6 +2269,29 @@ bool Recompiler::Recompile(
+             println("\t{} = {};", v(insn.operands[0]), vTemp());
+             break;
+ 
++        // Torchlight patch: FLOAT16_2 (3) and FLOAT16_4 (5). Xbox 360 halfs have no INF/NaN
++        // (exponent 31 is a normal number), so convert by hand.
++        case 3: // 2 halfs -> (x, y, 0, 1)
++        case 5: // 4 halfs -> (x, y, z, w)
++        {
++            println("\t{{");
++            println("\t\tauto xhalf = [](uint16_t h) -> float {{ uint32_t s = uint32_t(h & 0x8000) << 16; int32_t e = (h >> 10) & 0x1F; uint32_t m = h & 0x3FF; uint32_t bits;"
++                " if (e == 0 && m == 0) bits = s; else {{ if (e == 0) {{ e = 1; while (!(m & 0x400)) {{ m <<= 1; e--; }} m &= 0x3FF; }} bits = s | (uint32_t(e + 112) << 23) | (m << 13); }}"
++                " float f; memcpy(&f, &bits, 4); return f; }};");
++            const bool four = (insn.operands[2] >> 2) == 5;
++            const size_t count = four ? 4 : 2;
++            for (size_t i = 0; i < count; i++)
++                println("\t\t{}.f32[{}] = xhalf({}.u16[{}]);", vTemp(), 3 - i, v(insn.operands[1]), count - 1 - i);
++            if (!four)
++            {
++                println("\t\t{}.f32[1] = 0.0f;", vTemp());
++                println("\t\t{}.f32[0] = 1.0f;", vTemp());
++            }
++            println("\t\t{} = {};", v(insn.operands[0]), vTemp());
++            println("\t}}");
++            break;
++        }
++
+         default:
+             println("\t__builtin_debugtrap();");
+             break;
+@@ -2263,6 +2343,173 @@ bool Recompiler::Recompile(
+         println("\t{}.u64 = {}.u64 ^ {};", r(insn.operands[0]), r(insn.operands[1]), insn.operands[2] << 16);
+         break;
+ 
++    // ---- Torchlight additions: instructions this game uses that upstream lacks ----
++
++    case PPC_INST_BDZF:
++        println("\t--{}.u64;", ctr());
++        printCtrBranch(fmt::format("{}.u32 == 0 && !{}.{}", ctr(), cr(insn.operands[0] / 4), crBitName(insn.operands[0])), insn.operands[1]);
++        break;
++
++    case PPC_INST_BDNZT:
++        println("\t--{}.u64;", ctr());
++        printCtrBranch(fmt::format("{}.u32 != 0 && {}.{}", ctr(), cr(insn.operands[0] / 4), crBitName(insn.operands[0])), insn.operands[1]);
++        break;
++
++    case PPC_INST_LFSU:
++        printSetFlushMode(false);
++        println("\t{} = {} + {}.u32;", ea(), int32_t(insn.operands[1]), r(insn.operands[2]));
++        println("\t{}.u32 = PPC_LOAD_U32({});", temp(), ea());
++        println("\t{}.f64 = double({}.f32);", f(insn.operands[0]), temp());
++        println("\t{}.u32 = {};", r(insn.operands[2]), ea());
++        break;
++
++    case PPC_INST_LFSUX:
++        printSetFlushMode(false);
++        println("\t{} = {}.u32 + {}.u32;", ea(), r(insn.operands[1]), r(insn.operands[2]));
++        println("\t{}.u32 = PPC_LOAD_U32({});", temp(), ea());
++        println("\t{}.f64 = double({}.f32);", f(insn.operands[0]), temp());
++        println("\t{}.u32 = {};", r(insn.operands[1]), ea());
++        break;
++
++    case PPC_INST_LFDU:
++        printSetFlushMode(false);
++        println("\t{} = {} + {}.u32;", ea(), int32_t(insn.operands[1]), r(insn.operands[2]));
++        println("\t{}.u64 = PPC_LOAD_U64({});", f(insn.operands[0]), ea());
++        println("\t{}.u32 = {};", r(insn.operands[2]), ea());
++        break;
++
++    case PPC_INST_LFDUX:
++        printSetFlushMode(false);
++        println("\t{} = {}.u32 + {}.u32;", ea(), r(insn.operands[1]), r(insn.operands[2]));
++        println("\t{}.u64 = PPC_LOAD_U64({});", f(insn.operands[0]), ea());
++        println("\t{}.u32 = {};", r(insn.operands[1]), ea());
++        break;
++
++    case PPC_INST_STFSU:
++        printSetFlushMode(false);
++        println("\t{} = {} + {}.u32;", ea(), int32_t(insn.operands[1]), r(insn.operands[2]));
++        println("\t{}.f32 = float({}.f64);", temp(), f(insn.operands[0]));
++        println("\tPPC_STORE_U32({}, {}.u32);", ea(), temp());
++        println("\t{}.u32 = {};", r(insn.operands[2]), ea());
++        break;
++
++    case PPC_INST_STFSUX:
++        printSetFlushMode(false);
++        println("\t{} = {}.u32 + {}.u32;", ea(), r(insn.operands[1]), r(insn.operands[2]));
++        println("\t{}.f32 = float({}.f64);", temp(), f(insn.operands[0]));
++        println("\tPPC_STORE_U32({}, {}.u32);", ea(), temp());
++        println("\t{}.u32 = {};", r(insn.operands[1]), ea());
++        break;
++
++    case PPC_INST_STFDU:
++        printSetFlushMode(false);
++        println("\t{} = {} + {}.u32;", ea(), int32_t(insn.operands[1]), r(insn.operands[2]));
++        println("\tPPC_STORE_U64({}, {}.u64);", ea(), f(insn.operands[0]));
++        println("\t{}.u32 = {};", r(insn.operands[2]), ea());
++        break;
++
++    case PPC_INST_LHZU:
++        println("\t{} = {} + {}.u32;", ea(), int32_t(insn.operands[1]), r(insn.operands[2]));
++        println("\t{}.u64 = PPC_LOAD_U16({});", r(insn.operands[0]), ea());
++        println("\t{}.u32 = {};", r(insn.operands[2]), ea());
++        break;
++
++    case PPC_INST_LHAU:
++        println("\t{} = {} + {}.u32;", ea(), int32_t(insn.operands[1]), r(insn.operands[2]));
++        println("\t{}.s64 = int16_t(PPC_LOAD_U16({}));", r(insn.operands[0]), ea());
++        println("\t{}.u32 = {};", r(insn.operands[2]), ea());
++        break;
++
++    case PPC_INST_STHU:
++        println("\t{} = {} + {}.u32;", ea(), int32_t(insn.operands[1]), r(insn.operands[2]));
++        println("\tPPC_STORE_U16({}, {}.u16);", ea(), r(insn.operands[0]));
++        println("\t{}.u32 = {};", r(insn.operands[2]), ea());
++        break;
++
++    case PPC_INST_LBZUX:
++    case PPC_INST_LHZUX:
++    case PPC_INST_LWZUX:
++    case PPC_INST_LDUX:
++    {
++        const char* size = insn.opcode->id == PPC_INST_LBZUX ? "U8" : insn.opcode->id == PPC_INST_LHZUX ? "U16" : insn.opcode->id == PPC_INST_LWZUX ? "U32" : "U64";
++        println("\t{} = {}.u32 + {}.u32;", ea(), r(insn.operands[1]), r(insn.operands[2]));
++        println("\t{}.u64 = PPC_LOAD_{}({});", r(insn.operands[0]), size, ea());
++        println("\t{}.u32 = {};", r(insn.operands[1]), ea());
++        break;
++    }
++
++    case PPC_INST_STBUX:
++    case PPC_INST_STHUX:
++    case PPC_INST_STDUX:
++    {
++        const char* size = insn.opcode->id == PPC_INST_STBUX ? "U8" : insn.opcode->id == PPC_INST_STHUX ? "U16" : "U64";
++        const char* field = insn.opcode->id == PPC_INST_STBUX ? "u8" : insn.opcode->id == PPC_INST_STHUX ? "u16" : "u64";
++        println("\t{} = {}.u32 + {}.u32;", ea(), r(insn.operands[1]), r(insn.operands[2]));
++        println("\tPPC_STORE_{}({}, {}.{});", size, ea(), r(insn.operands[0]), field);
++        println("\t{}.u32 = {};", r(insn.operands[1]), ea());
++        break;
++    }
++
++    case PPC_INST_LHBRX:
++        print("\t{}.u64 = __builtin_bswap16(PPC_LOAD_U16(", r(insn.operands[0]));
++        if (insn.operands[1] != 0)
++            print("{}.u32 + ", r(insn.operands[1]));
++        println("{}.u32));", r(insn.operands[2]));
++        break;
++
++    case PPC_INST_EQV:
++        println("\t{}.u64 = ~({}.u64 ^ {}.u64);", r(insn.operands[0]), r(insn.operands[1]), r(insn.operands[2]));
++        if (strchr(insn.opcode->name, '.'))
++            println("\t{}.compare<int32_t>({}.s32, 0, {});", cr(0), r(insn.operands[0]), xer());
++        break;
++
++    case PPC_INST_ADDC:
++        println("\t{}.ca = {}.u32 + {}.u32 < {}.u32;", xer(), r(insn.operands[1]), r(insn.operands[2]), r(insn.operands[1]));
++        println("\t{}.u64 = {}.u64 + {}.u64;", r(insn.operands[0]), r(insn.operands[1]), r(insn.operands[2]));
++        if (strchr(insn.opcode->name, '.'))
++            println("\t{}.compare<int32_t>({}.s32, 0, {});", cr(0), r(insn.operands[0]), xer());
++        break;
++
++    case PPC_INST_ADDME:
++        // rD = rA + CA - 1; carry out unless rA == 0 and CA == 0
++        println("\t{}.u8 = ({}.u32 != 0) | {}.ca;", temp(), r(insn.operands[1]), xer());
++        println("\t{}.u64 = {}.u64 + {}.ca - 1;", r(insn.operands[0]), r(insn.operands[1]), xer());
++        println("\t{}.ca = {}.u8;", xer(), temp());
++        if (strchr(insn.opcode->name, '.'))
++            println("\t{}.compare<int32_t>({}.s32, 0, {});", cr(0), r(insn.operands[0]), xer());
++        break;
++
++    case PPC_INST_SUBFZE:
++        // rD = ~rA + CA; carry out only when rA == 0 and CA == 1
++        println("\t{}.u8 = ({}.u32 == 0) & {}.ca;", temp(), r(insn.operands[1]), xer());
++        println("\t{}.u64 = ~{}.u64 + {}.ca;", r(insn.operands[0]), r(insn.operands[1]), xer());
++        println("\t{}.ca = {}.u8;", xer(), temp());
++        if (strchr(insn.opcode->name, '.'))
++            println("\t{}.compare<int32_t>({}.s32, 0, {});", cr(0), r(insn.operands[0]), xer());
++        break;
++
++    case PPC_INST_LVEHX:
++        // Same as lvewx/lvx: loads the aligned 16 bytes holding the element.
++        print("\tsimde_mm_store_si128((simde__m128i*){}.u8, simde_mm_shuffle_epi8(simde_mm_load_si128((simde__m128i*)(base + ((", v(insn.operands[0]));
++        if (insn.operands[1] != 0)
++            print("{}.u32 + ", r(insn.operands[1]));
++        println("{}.u32) & ~0xF))), simde_mm_load_si128((simde__m128i*)VectorMaskL)));", r(insn.operands[2]));
++        break;
++
++    case PPC_INST_VPKSWSS128:
++        println("\tsimde_mm_store_si128((simde__m128i*){}.s16, simde_mm_packs_epi32(simde_mm_load_si128((simde__m128i*){}.s32), simde_mm_load_si128((simde__m128i*){}.s32)));", v(insn.operands[0]), v(insn.operands[2]), v(insn.operands[1]));
++        break;
++
++    case PPC_INST_VSLO128:
++        // Shift left by octets. With the whole vector byte-reversed in host
++        // memory, a big-endian left shift moves bytes toward higher host indices.
++        println("\t{{ uint8_t sh_ = ({}.u8[0] >> 3) & 0xF; uint8_t t_[16]; for (int i_ = 0; i_ < 16; i_++) t_[i_] = i_ >= sh_ ? {}.u8[i_ - sh_] : 0; memcpy({}.u8, t_, 16); }}", v(insn.operands[2]), v(insn.operands[1]), v(insn.operands[0]));
++        break;
++
++    case PPC_INST_VCFPUXWS128:
++        println("\tfor (int i_ = 0; i_ < 4; i_++) {{ double x_ = double({}.f32[i_]) * {}.0; {}.u32[i_] = x_ != x_ || x_ <= 0.0 ? 0u : x_ >= 4294967295.0 ? 0xFFFFFFFFu : uint32_t(x_); }}", v(insn.operands[1]), 1u << insn.operands[2], v(insn.operands[0]));
++        break;
++
+     default:
+         return false;
+     }
+@@ -2284,6 +2531,12 @@ bool Recompiler::Recompile(
+ 
+ bool Recompiler::Recompile(const Function& fn)
+ {
++    // Torchlight Step 11: per-function register locals (safe_locals)
++    {
++        const bool ctxOnly = config.safeLocals && (ctxOnlyFunctions.count(uint32_t(fn.base)) != 0);
++        fnNonArgLocals = config.nonArgumentRegistersAsLocalVariables && !ctxOnly;
++        fnNonVolatileLocals = config.nonVolatileRegistersAsLocalVariables && !ctxOnly;
++    }
+     auto base = fn.base;
+     auto end = base + fn.size;
+     auto* data = (uint32_t*)image.Find(base);
+@@ -2500,6 +2753,339 @@ bool Recompiler::Recompile(const Function& fn)
+     return allRecompiled;
+ }
+ 
++// Torchlight Step 11 (config safe_locals = true): non_argument_as_local / non_volatile_as_local
++// turned on per function. A register kept in a C++ local is invisible to every other function, which
++// is only correct if no function reads a register value that another function left there outside the
++// ABI. Functions that must keep every register in ctx ("ctx-only"):
++//  1. functions that read r0/r2/r11/r12/r14-r31, f0/f14-f31, v14-v127 before writing them (linear
++//     scan; storing a not yet written register to the stack through r1/r12 is a prolog save and does
++//     not count): MSVC __finally funclets (read the parent's r12/r30/r31), split pieces of one real
++//     function (XenonRecomp boundaries, jump-table gap functions), __chkstk (size in r12), ...
++//  2. functions that read r0/r11/r12/f0/v32-v63 after a call before writing them (a non-ABI value
++//     returned in a volatile register), and the function called right before;
++//  3. every function that calls or branches to a function of (1) or into the middle of a function;
++//  4. functions that call setjmp (the whole ctx is copied and restored around it), call
++//     _local_unwind or have an MSVC __C_specific_handler scope table (RtlUnwind runs their
++//     __finally funclets with the parent's ctx), the funclets themselves, and the
++//     __save* / __rest* register helpers.
++// Everything else keeps r14-r31 etc. as C++ locals, so the host compiler can keep them in registers.
++static bool SW(std::string_view s, std::string_view p) { return s.size() >= p.size() && s.compare(0, p.size(), p) == 0; }
++static bool EW(std::string_view s, std::string_view p) { return s.size() >= p.size() && s.compare(s.size() - p.size(), p.size(), p) == 0; }
++
++void Recompiler::AnalyseLocalSafety()
++{
++    std::vector<std::pair<uint32_t, size_t>> bases; // function start -> index
++    bases.reserve(functions.size());
++    for (size_t i = 0; i < functions.size(); i++)
++        bases.emplace_back(uint32_t(functions[i].base), i);
++    std::sort(bases.begin(), bases.end());
++    auto containing = [&](uint32_t addr) -> int64_t
++    {
++        auto it = std::upper_bound(bases.begin(), bases.end(), std::make_pair(addr, SIZE_MAX));
++        if (it == bases.begin()) return -1;
++        --it;
++        const Function& fn = functions[it->second];
++        return (addr >= fn.base && addr < fn.base + fn.size) ? int64_t(it->second) : -1;
++    };
++
++    // register key: 0-31 r, 32-63 f, 64-191 v
++    auto candidate = [](int key)
++    {
++        if (key < 32) return key == 0 || key == 2 || key == 11 || key == 12 || key >= 14;
++        if (key < 64) { const int f = key - 32; return f == 0 || f >= 14; }
++        const int v = key - 64;
++        return v >= 14;
++    };
++    auto volatileCandidate = [](int key)
++    {
++        if (key < 32) return key == 0 || key == 11 || key == 12;
++        if (key < 64) return key == 32;
++        const int v = key - 64;
++        return v >= 32 && v <= 63;
++    };
++
++    std::vector<uint8_t> rbw(functions.size()), ctxOnly(functions.size());
++    std::vector<std::string> why(functions.size());
++    std::vector<std::vector<uint32_t>> targets(functions.size());
++    size_t reasons[6]{};
++
++    for (size_t i = 0; i < functions.size(); i++)
++    {
++        const Function& fn = functions[i];
++        auto* data = (const uint32_t*)image.Find(fn.base);
++        if (data == nullptr) { ctxOnly[i] = 1; continue; }
++
++        auto symbol = image.symbols.find(fn.base);
++        if (symbol != image.symbols.end() && (symbol->name.find("__save") == 0 || symbol->name.find("__rest") == 0))
++            ctxOnly[i] = 1, reasons[3]++;
++
++        // MSVC SEH scope table in front of the function: handler thunk at -8, scope table at -4
++        if (config.sehHandlerThunkAddress != 0)
++        {
++            auto* pre = (const uint32_t*)image.Find(fn.base - 8);
++            if (pre && ByteSwap(pre[0]) == config.sehHandlerThunkAddress)
++            {
++                ctxOnly[i] = 1, reasons[4]++;
++                auto* table = (const uint32_t*)image.Find(ByteSwap(pre[1]));
++                if (table)
++                {
++                    const uint32_t count = ByteSwap(table[0]);
++                    for (uint32_t s = 0; s < count && s < 64; s++)
++                    {
++                        const uint32_t handler = ByteSwap(table[1 + s * 4 + 2]);
++                        const int64_t h = containing(handler);
++                        if (h >= 0) ctxOnly[size_t(h)] = 1;
++                    }
++                }
++            }
++        }
++
++        // decode: per instruction the register written, the registers read, calls and successors
++        const size_t n = fn.size / 4;
++        struct Ins
++        {
++            int dest = -1, dest2 = -1;
++            int reads[8]; int nReads = 0;
++            bool save = false;        // reads[0] is a prolog save ("stw r31,-8(r1)") when not written yet
++            bool call = false;
++            int callTarget = -1;      // index into targets[i]
++            int succ[2] = { -1, -1 }; // in-function successors (instruction index)
++            std::vector<int> table;   // switch-table successors
++        };
++        std::vector<Ins> code(n);
++        const uint32_t* insData = data;
++        bool computedJump = false; // a bctr without a switch table: some code may be reached that the CFG misses
++        for (size_t k = 0; k < n; k++)
++        {
++            const uint32_t addr = uint32_t(fn.base + k * 4);
++            const uint32_t instruction = ByteSwap(insData[k]);
++            const size_t op = PPC_OP(instruction);
++            Ins& in = code[k];
++            auto local = [&](uint32_t a) -> int { return (a >= fn.base && a < fn.base + fn.size) ? int((a - fn.base) / 4) : -1; };
++            bool fallthrough = true;
++            if (op == PPC_OP_B || op == PPC_OP_BC)
++            {
++                const uint32_t target = op == PPC_OP_B ? uint32_t(addr + PPC_BI(instruction)) : uint32_t(addr + PPC_BD(instruction));
++                const bool link = PPC_BL(instruction);
++                if ((instruction & 2) == 0 && local(target) < 0)
++                {
++                    targets[i].push_back(target);
++                    if (target == config.setJmpAddress && config.setJmpAddress != 0) ctxOnly[i] = 1, reasons[5]++;
++                    if (target == config.localUnwindAddress && config.localUnwindAddress != 0) ctxOnly[i] = 1, reasons[4]++;
++                    if (link) { in.call = true; in.callTarget = int(targets[i].size() - 1); }
++                }
++                else if ((instruction & 2) == 0 && !link)
++                    in.succ[1] = local(target);
++                // unconditional b (or bc "branch always", BO = 1z1zz) without link ends the block
++                const uint32_t bo = (instruction >> 21) & 31;
++                if (!link && (op == PPC_OP_B || (bo & 0x14) == 0x14))
++                    fallthrough = false;
++                if (link) in.call = true;
++            }
++            else if (op == 19)
++            {
++                const uint32_t xo = (instruction >> 1) & 0x3FF;
++                const uint32_t bo = (instruction >> 21) & 31;
++                const bool link = instruction & 1;
++                if ((xo == 16 || xo == 528) && !link && (bo & 0x14) == 0x14)
++                    fallthrough = false; // blr / bctr
++                if (xo == 528 && link)
++                    in.call = true;      // bctrl: indirect call
++                auto sw = config.switchTables.find(addr);
++                if (xo == 528 && sw != config.switchTables.end())
++                    for (auto label : sw->second.labels)
++                        if (local(label) >= 0) in.table.push_back(local(label));
++                if (xo == 528 && !link && sw == config.switchTables.end())
++                    computedJump = true;
++            }
++            if (fallthrough && k + 1 < n)
++                in.succ[0] = int(k + 1);
++            if (op == PPC_OP_B || op == PPC_OP_BC || op == 19)
++                continue; // no GPR/FPR/VR operands
++
++            ppc_insn insn;
++            ppc::Disassemble(insData + k, 4, addr, insn);
++            if (insn.opcode == nullptr)
++                continue;
++            const std::string_view name = insn.opcode->name;
++            const bool noDest = SW(name, "st") || SW(name, "cmp") || SW(name, "fcmp") || SW(name, "mt") ||
++                SW(name, "tw") || SW(name, "td") || SW(name, "dcb") || SW(name, "icb") ||
++                name == "sync" || name == "eieio" || name == "isync" || name == "lwsync";
++            const bool isStore = SW(name, "st");
++
++            struct Tok { int key; bool base; };
++            Tok toks[8];
++            int nt = 0;
++            const char* s = insn.op_str;
++            for (size_t p = 0; s[p] != 0 && nt < 8; )
++            {
++                const char c = s[p];
++                const bool start = (p == 0 || s[p - 1] == ',' || s[p - 1] == '(' || s[p - 1] == ' ');
++                if (start && (c == 'r' || c == 'f' || c == 'v') && isdigit((unsigned char)s[p + 1]))
++                {
++                    size_t q = p + 1;
++                    int num = 0;
++                    while (isdigit((unsigned char)s[q])) num = num * 10 + (s[q++] - '0');
++                    if (s[q] == 0 || s[q] == ',' || s[q] == ')' || s[q] == ' ')
++                    {
++                        if ((c == 'r' && num < 32) || (c == 'f' && num < 32) || (c == 'v' && num < 128))
++                            toks[nt++] = Tok{ c == 'r' ? num : c == 'f' ? 32 + num : 64 + num, p > 0 && s[p - 1] == '(' };
++                    }
++                    p = q;
++                }
++                else
++                    p++;
++            }
++            // rA = r0 in a load / store / cache instruction means the constant 0, not a register
++            const bool cacheOp = SW(name, "dcb") || SW(name, "icb");
++            const bool memOp = cacheOp || SW(name, "st") || (SW(name, "l") && !SW(name, "li"));
++            const int raIndex = cacheOp ? 0 : 1;
++            // traps ("twi 31,r0,22" = debug break) produce nothing; their operands are not data reads
++            const bool trap = SW(name, "tw") || SW(name, "td");
++            for (int t = noDest ? 0 : 1; t < nt && !trap; t++)
++                if (candidate(toks[t].key) && !(memOp && t == raIndex && toks[t].key == 0))
++                {
++                    if (t == 0 && isStore && nt >= 2 && toks[nt - 1].base && (toks[nt - 1].key == 1 || toks[nt - 1].key == 12))
++                        in.save = true;
++                    in.reads[in.nReads++] = toks[t].key;
++                }
++            if (!noDest && nt > 0)
++                in.dest = toks[0].key;
++            if ((EW(name, "u") || EW(name, "ux")) && nt >= 2)
++                in.dest2 = toks[nt - 1].key;
++            if (SW(name, "lmw") && nt > 0) // load multiple: rD..r31
++                in.dest2 = -2;
++        }
++
++        // forward dataflow: W = registers written on every path from the entry (must),
++        // C = volatile registers a call may have clobbered on some path since they were last written (may)
++        using Bits = std::bitset<192>;
++        Bits volatileMask;
++        for (int k = 0; k < 192; k++) if (volatileCandidate(k)) volatileMask.set(k);
++        std::vector<Bits> inW(n), inC(n);
++        std::vector<uint8_t> reached(n);
++        std::vector<int> work;
++        if (n > 0) { reached[0] = 1; work.push_back(0); }
++        while (!work.empty())
++        {
++            const int k = work.back(); work.pop_back();
++            Bits w = inW[k], c = inC[k];
++            const Ins& in = code[k];
++            if (in.dest >= 0) { w.set(in.dest); c.reset(in.dest); }
++            if (in.dest2 >= 0) { w.set(in.dest2); c.reset(in.dest2); }
++            if (in.dest2 == -2 && in.dest >= 0) for (int r = in.dest; r < 32; r++) { w.set(r); c.reset(r); }
++            if (in.call) c |= volatileMask;
++            auto flow = [&](int s)
++            {
++                if (s < 0) return;
++                if (!reached[s]) { reached[s] = 1; inW[s] = w; inC[s] = c; work.push_back(s); return; }
++                const Bits nw = inW[s] & w, nc = inC[s] | c;
++                if (nw != inW[s] || nc != inC[s]) { inW[s] = nw; inC[s] = nc; work.push_back(s); }
++            };
++            flow(in.succ[0]);
++            flow(in.succ[1]);
++            for (int s : in.table) flow(s);
++        }
++        int lastCall = -1;
++        for (size_t k = 0; k < n; k++)
++        {
++            const Ins& in = code[k];
++            if (in.call && in.callTarget >= 0) lastCall = in.callTarget;
++            if (!reached[k])
++            {
++                // code the in-function control flow does not reach. With a computed jump (bctr without a
++                // switch table) its register state is unknown, so a register read there counts as
++                // read-before-write. Without one it is only entered by exception dispatch (__except
++                // blocks, e.g. in __RTDynamicCast), which never runs in this game (no RtlRaiseException).
++                if (computedJump && in.nReads > 0 && !(in.nReads == 1 && in.save))
++                {
++                    if (!rbw[i]) reasons[2]++;
++                    rbw[i] = 1;
++                    if (why[i].empty()) why[i] = fmt::format(" unreached {:X}", fn.base + k * 4);
++                }
++                continue;
++            }
++            for (int t = 0; t < in.nReads; t++)
++            {
++                const int key = in.reads[t];
++                const bool unwritten = !inW[k].test(key);
++                const bool clobbered = inC[k].test(key);
++                if (!unwritten && !clobbered) continue;
++                if (t == 0 && in.save && unwritten) continue;
++                if (why[i].empty())
++                {
++                    ppc_insn insn;
++                    ppc::Disassemble(insData + k, 4, uint32_t(fn.base + k * 4), insn);
++                    why[i] = fmt::format(" {} {:X} {} {}", unwritten ? "rbw" : "vol", fn.base + k * 4, insn.opcode ? insn.opcode->name : "?", insn.op_str);
++                }
++                if (unwritten)
++                    rbw[i] = 1;
++                else
++                {
++                    ctxOnly[i] = 1, reasons[1]++;
++                    if (lastCall >= 0)
++                    {
++                        const int64_t callee = containing(targets[i][size_t(lastCall)]);
++                        if (callee >= 0) ctxOnly[size_t(callee)] = 1;
++                    }
++                }
++            }
++        }
++    }
++
++    size_t rbwCount = 0;
++    for (size_t i = 0; i < functions.size(); i++)
++        if (rbw[i]) { ctxOnly[i] = 1; rbwCount++; }
++    reasons[0] = rbwCount;
++    // callers / branchers of the functions that read registers they did not write
++    size_t propagated = 0;
++    std::unordered_map<size_t, size_t> blame; // function -> callers it made ctx-only
++    for (size_t i = 0; i < functions.size(); i++)
++    {
++        if (ctxOnly[i]) continue;
++        for (uint32_t t : targets[i])
++        {
++            const int64_t j = containing(t);
++            if (j < 0) continue;
++            const bool mid = uint32_t(functions[size_t(j)].base) != t; // a jump into the middle of another function
++            // calls of the __save* / __rest* register helpers are left out of local functions entirely
++            auto sym = image.symbols.find(functions[size_t(j)].base);
++            if (!mid && sym != image.symbols.end() && (sym->name.find("__save") == 0 || sym->name.find("__rest") == 0))
++                continue;
++            if (rbw[size_t(j)] || mid)
++            {
++                blame[size_t(j)]++;
++                ctxOnly[i] = 1;
++                if (mid) ctxOnly[size_t(j)] = 1;
++                propagated++;
++                break;
++            }
++        }
++    }
++
++    ctxOnlyFunctions.clear();
++    for (size_t i = 0; i < functions.size(); i++)
++        if (ctxOnly[i]) ctxOnlyFunctions.insert(uint32_t(functions[i].base));
++    fmt::println("safe_locals: {} of {} functions keep registers in ctx (read-before-write {}, volatile after call {}, "
++        "callers {}, helpers {}, SEH/local unwind {}, setjmp {})", ctxOnlyFunctions.size(), functions.size(), reasons[0], reasons[1],
++        propagated, reasons[3], reasons[4], reasons[5]);
++
++    // list for review
++    std::string list;
++    {
++        std::vector<std::pair<size_t, size_t>> top(blame.begin(), blame.end());
++        std::sort(top.begin(), top.end(), [](auto& a, auto& b) { return a.second > b.second; });
++        for (size_t k = 0; k < top.size() && k < 40; k++)
++            list += fmt::format("# blame {:X}: {} callers{}\n", functions[top[k].first].base, top[k].second, why[top[k].first]);
++    }
++    for (size_t i = 0; i < functions.size(); i++)
++        if (ctxOnly[i]) list += fmt::format("{:X}{}\n", functions[i].base, why[i]);
++    std::string directoryPath = config.directoryPath;
++    if (!directoryPath.empty()) directoryPath += "/";
++    FILE* f = fopen(fmt::format("{}{}/safe_locals_ctx_only.txt", directoryPath, config.outDirectoryPath).c_str(), "wb");
++    if (f) { fwrite(list.data(), 1, list.size(), f); fclose(f); }
++}
++
+ void Recompiler::Recompile(const std::filesystem::path& headerFilePath)
+ {
+     out.reserve(10 * 1024 * 1024);
+@@ -2522,9 +3108,10 @@ void Recompiler::Recompile(const std::filesystem::path& headerFilePath)
+             println("#define PPC_CONFIG_SKIP_MSR");      
+         if (config.crRegistersAsLocalVariables)
+             println("#define PPC_CONFIG_CR_AS_LOCAL");      
+-        if (config.nonArgumentRegistersAsLocalVariables)
++        // (safe_locals: ctx keeps every register, the functions that must use ctx still need them)
++        if (config.nonArgumentRegistersAsLocalVariables && !config.safeLocals)
+             println("#define PPC_CONFIG_NON_ARGUMENT_AS_LOCAL");   
+-        if (config.nonVolatileRegistersAsLocalVariables)
++        if (config.nonVolatileRegistersAsLocalVariables && !config.safeLocals)
+             println("#define PPC_CONFIG_NON_VOLATILE_AS_LOCAL");
+ 
+         println("");
+@@ -2602,6 +3189,9 @@ void Recompiler::Recompile(const std::filesystem::path& headerFilePath)
+         SaveCurrentOutData("ppc_func_mapping.cpp");
+     }
+ 
++    if (config.safeLocals)
++        AnalyseLocalSafety();
++
+     for (size_t i = 0; i < functions.size(); i++)
+     {
+         if ((i % 256) == 0)
+diff --git a/XenonRecomp/recompiler.h b/XenonRecomp/recompiler.h
+index 8242db5..fafc4db 100644
+--- a/XenonRecomp/recompiler.h
++++ b/XenonRecomp/recompiler.h
+@@ -35,6 +35,13 @@ struct Recompiler
+     size_t cppFileIndex = 0;
+     RecompilerConfig config;
+ 
++    // Torchlight Step 11 (safe_locals): functions that must keep all registers in ctx, and the
++    // switches for the function being emitted.
++    std::unordered_set<uint32_t> ctxOnlyFunctions;
++    bool fnNonArgLocals = false;
++    bool fnNonVolatileLocals = false;
++    void AnalyseLocalSafety();
++
+     bool LoadConfig(const std::string_view& configFilePath);
+ 
+     template<class... Args>
+diff --git a/XenonRecomp/recompiler_config.cpp b/XenonRecomp/recompiler_config.cpp
+index 81330a4..ef1ce4e 100644
+--- a/XenonRecomp/recompiler_config.cpp
++++ b/XenonRecomp/recompiler_config.cpp
+@@ -37,6 +37,10 @@ void RecompilerConfig::Load(const std::string_view& configFilePath)
+         saveVmx64Address = main["savevmx_64_address"].value_or(0u);
+         longJmpAddress = main["longjmp_address"].value_or(0u);
+         setJmpAddress = main["setjmp_address"].value_or(0u);
++        // Torchlight Step 11: per-function locals (see Recompiler::AnalyseLocalSafety)
++        safeLocals = main["safe_locals"].value_or(false);
++        localUnwindAddress = main["local_unwind_address"].value_or(0u);
++        sehHandlerThunkAddress = main["seh_handler_thunk_address"].value_or(0u);
+ 
+         if (restGpr14Address == 0) fmt::println("ERROR: __restgprlr_14 address is unspecified");
+         if (saveGpr14Address == 0) fmt::println("ERROR: __savegprlr_14 address is unspecified");
+diff --git a/XenonRecomp/recompiler_config.h b/XenonRecomp/recompiler_config.h
+index 534e503..5a71da7 100644
+--- a/XenonRecomp/recompiler_config.h
++++ b/XenonRecomp/recompiler_config.h
+@@ -49,6 +49,11 @@ struct RecompilerConfig
+     uint32_t saveVmx64Address = 0;
+     uint32_t longJmpAddress = 0;
+     uint32_t setJmpAddress = 0;
++    // Torchlight Step 11: non_argument_as_local / non_volatile_as_local only for functions that are
++    // safe (see Recompiler::AnalyseLocalSafety); all others keep every register in ctx.
++    bool safeLocals = false;
++    uint32_t localUnwindAddress = 0;
++    uint32_t sehHandlerThunkAddress = 0;
+     std::unordered_map<uint32_t, uint32_t> functions;
+     std::unordered_map<uint32_t, uint32_t> invalidInstructions;
+     std::unordered_map<uint32_t, RecompilerMidAsmHook> midAsmHooks;
+diff --git a/XenonUtils/ppc_context.h b/XenonUtils/ppc_context.h
+index 31a86cd..270dbc6 100644
+--- a/XenonUtils/ppc_context.h
++++ b/XenonUtils/ppc_context.h
+@@ -31,6 +31,22 @@
+ 
+ #define PPC_FUNC_PROLOGUE() __builtin_assume(((size_t)base & 0x1F) == 0)
+ 
++// Torchlight: guest setjmp/longjmp. The host buffer is stored at the start of the guest jmp_buf
++// (> 1 KB). Windows x64: our own non-unwinding setjmp/longjmp (runtime cpu/host_setjmp.cpp) -
++// the CRT longjmp unwinds host frames (crashed) and clang's __builtin_setjmp restores a wrong
++// rbp on Win64. Elsewhere libc _setjmp/_longjmp. The caller restores the guest registers from
++// its saved PPCContext copy.
++#ifndef PPC_SETJMP
++extern "C" [[noreturn]] void PPCHostLongJmp(void* buf, int value);
++#if defined(_WIN32) && defined(__x86_64__)
++extern "C" __attribute__((returns_twice)) int PPCHostSetJmp(void* buf);
++#define PPC_SETJMP(buf) PPCHostSetJmp(buf)
++#else
++#define PPC_SETJMP(buf) _setjmp(*reinterpret_cast<jmp_buf*>(buf))
++#endif
++#define PPC_LONGJMP(buf, val) PPCHostLongJmp(buf, val)
++#endif
++
+ #ifndef PPC_LOAD_U8
+ #define PPC_LOAD_U8(x) *(volatile uint8_t*)(base + (x))
+ #endif
